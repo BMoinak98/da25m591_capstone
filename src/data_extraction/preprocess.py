@@ -1,0 +1,159 @@
+import hashlib
+from typing import Dict, List, Optional
+
+import numpy as np
+from PIL import Image
+
+from src.data_extraction.dataset import CandidateRegion, QueryExample
+
+
+class RegionPreprocessor:
+    def __init__(
+        self,
+        padding_ratio: float = 0.08,
+        image_size: int = 384,
+        use_ocr: bool = True,
+    ):
+        self.padding_ratio = padding_ratio
+        self.image_size = image_size
+        self.use_ocr = use_ocr
+        self._ocr_engine = None
+        self._ocr_cache: Dict[str, str] = {}
+
+    @property
+    def ocr_engine(self):
+        if self._ocr_engine is None and self.use_ocr:
+            from rapidocr_onnxruntime import RapidOCR
+            self._ocr_engine = RapidOCR()
+        return self._ocr_engine
+
+    def _to_pixel_bbox(self, bbox: List[float], width: int, height: int) -> List[int]:
+        x1, y1, x2, y2 = bbox
+        max_coord = max(abs(x1), abs(y1), abs(x2), abs(y2))
+
+        if max_coord <= 1.001:
+            # Normalized [0, 1]
+            px1, py1, px2, py2 = x1 * width, y1 * height, x2 * width, y2 * height
+        elif max_coord <= 1000.0 and (width > 1000 or height > 1000):
+            # Normalized [0, 1000]
+            px1 = (x1 / 1000.0) * width
+            py1 = (y1 / 1000.0) * height
+            px2 = (x2 / 1000.0) * width
+            py2 = (y2 / 1000.0) * height
+        else:
+            # Absolute pixels
+            px1, py1, px2, py2 = x1, y1, x2, y2
+
+        bw = max(1.0, px2 - px1)
+        bh = max(1.0, py2 - py1)
+        pad_x = bw * self.padding_ratio
+        pad_y = bh * self.padding_ratio
+
+        cx1 = max(0, int(round(px1 - pad_x)))
+        cy1 = max(0, int(round(py1 - pad_y)))
+        cx2 = min(width, int(round(px2 + pad_x)))
+        cy2 = min(height, int(round(py2 + pad_y)))
+
+        if cx2 <= cx1:
+            cx2 = min(width, cx1 + 4)
+        if cy2 <= cy1:
+            cy2 = min(height, cy1 + 4)
+
+        return [cx1, cy1, cx2, cy2]
+
+    def crop_region(self, cand: CandidateRegion) -> Image.Image:
+        if cand.crop_image is not None:
+            return cand.crop_image.convert("RGB")
+
+        if cand.page_image is not None:
+            w, h = cand.page_image.size
+            cx1, cy1, cx2, cy2 = self._to_pixel_bbox(cand.bbox, w, h)
+            cand.norm_area = ((cx2 - cx1) * (cy2 - cy1)) / float(max(1, w * h))
+            return cand.page_image.crop((cx1, cy1, cx2, cy2)).convert("RGB")
+
+        # Fallback blank placeholder if neither crop nor page image is supplied
+        return Image.new("RGB", (self.image_size, self.image_size), color=(255, 255, 255))
+
+    def extract_text(self, cand: CandidateRegion, crop_img: Image.Image) -> str:
+        if cand.raw_text:
+            return cand.raw_text
+        if not self.use_ocr:
+            return ""
+
+        cache_key = hashlib.md5(
+            f"{cand.doc_id}_{cand.page_idx}_{cand.candidate_id}_{cand.bbox}".encode("utf-8")
+        ).hexdigest()
+        if cache_key in self._ocr_cache:
+            return self._ocr_cache[cache_key]
+
+        if crop_img.width < 6 or crop_img.height < 6:
+            self._ocr_cache[cache_key] = ""
+            return ""
+
+        result, _ = self.ocr_engine(np.array(crop_img))
+        if not result:
+            extracted = ""
+        else:
+            extracted = " ".join(str(line[1]).strip() for line in result if len(line) >= 2)
+
+        self._ocr_cache[cache_key] = extracted
+        return extracted
+
+    @staticmethod
+    def attach_nearest_captions(candidates: List[CandidateRegion]) -> None:
+        """Associates nearby caption/title blocks on the same page with figures and tables."""
+        by_page: Dict[int, List[CandidateRegion]] = {}
+        for c in candidates:
+            by_page.setdefault(c.page_idx, []).append(c)
+
+        for _, page_cands in by_page.items():
+            text_like = [
+                c for c in page_cands
+                if any(k in c.category for k in ("caption", "title", "text")) and (c.ocr_text or c.raw_text)
+            ]
+            for c in page_cands:
+                if not any(k in c.category for k in ("figure", "table", "chart", "plot")):
+                    continue
+                cy_center = 0.5 * (c.bbox[1] + c.bbox[3])
+                best_cap = ""
+                best_dist = float("inf")
+                for t in text_like:
+                    if t.candidate_id == c.candidate_id:
+                        continue
+                    txt = (t.ocr_text or t.raw_text).strip()
+                    low = txt.lower()
+                    is_explicit_cap = (
+                        "caption" in t.category
+                        or low.startswith(("fig.", "figure ", "table ", "tab."))
+                    )
+                    ty_center = 0.5 * (t.bbox[1] + t.bbox[3])
+                    dist = abs(ty_center - cy_center)
+                    if is_explicit_cap:
+                        dist *= 0.25
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_cap = txt[:300]
+                c.caption = best_cap
+
+    def prepare_example(self, example: QueryExample) -> QueryExample:
+        for cand in example.candidates:
+            crop = self.crop_region(cand)
+            cand.crop_image = crop
+            cand.ocr_text = self.extract_text(cand, crop)
+            if cand.norm_area == 0.0:
+                bw = max(0.0, cand.bbox[2] - cand.bbox[0])
+                bh = max(0.0, cand.bbox[3] - cand.bbox[1])
+                cand.norm_area = min(1.0, bw * bh) if max(cand.bbox) <= 1.001 else 0.05
+
+        self.attach_nearest_captions(example.candidates)
+        return example
+
+    @staticmethod
+    def format_candidate_text(cand: CandidateRegion) -> str:
+        body = (cand.ocr_text or cand.raw_text or "").strip()
+        parts = [f"[{cand.category.upper()}]"]
+        if cand.caption:
+            parts.append(f"Caption: {cand.caption}")
+        if body:
+            parts.append(body)
+        return " ".join(parts).strip()

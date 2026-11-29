@@ -1,0 +1,13 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+.DS_Store
+.venv
+venv
+data/
+notebooks/
+outputs/
+src/training/
+src/evaluation/
+requirements-train.txt
