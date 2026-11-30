@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 import requests
 from PIL import Image
 

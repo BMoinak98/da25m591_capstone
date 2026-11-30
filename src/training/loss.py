@@ -1,6 +1,20 @@
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def _unwrap_tensor(out: Any) -> torch.Tensor:
+    if isinstance(out, torch.Tensor):
+        return out
+    if hasattr(out, "pooler_output") and out.pooler_output is not None:
+        return out.pooler_output
+    if hasattr(out, "text_embeds") and out.text_embeds is not None:
+        return out.text_embeds
+    if hasattr(out, "image_embeds") and out.image_embeds is not None:
+        return out.image_embeds
+    return out[0]
 
 
 class SymmetricContrastiveLoss(nn.Module):
@@ -10,11 +24,11 @@ class SymmetricContrastiveLoss(nn.Module):
         super().__init__()
         self.temperature = temperature
 
-    def forward(self, text_embeds: torch.Tensor, image_embeds: torch.Tensor) -> torch.Tensor:
-        text_embeds = F.normalize(text_embeds, p=2, dim=-1)
-        image_embeds = F.normalize(image_embeds, p=2, dim=-1)
+    def forward(self, text_embeds: Any, image_embeds: Any) -> torch.Tensor:
+        text_tensor = F.normalize(_unwrap_tensor(text_embeds), p=2, dim=-1)
+        image_tensor = F.normalize(_unwrap_tensor(image_embeds), p=2, dim=-1)
 
-        logits = torch.matmul(text_embeds, image_embeds.T) / self.temperature
+        logits = torch.matmul(text_tensor, image_tensor.T) / self.temperature
         labels = torch.arange(logits.size(0), device=logits.device)
 
         loss_t2i = F.cross_entropy(logits, labels)

@@ -1,5 +1,5 @@
 import re
-from typing import List
+from typing import Any, List
 
 import numpy as np
 import torch
@@ -12,6 +12,18 @@ from transformers import AutoModel, AutoProcessor
 
 def _tokenize_bm25(text: str) -> List[str]:
     return re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", text.lower())
+
+
+def _extract_embed_tensor(output: Any) -> torch.Tensor:
+    if isinstance(output, torch.Tensor):
+        return output
+    if hasattr(output, "pooler_output") and output.pooler_output is not None:
+        return output.pooler_output
+    if hasattr(output, "text_embeds") and output.text_embeds is not None:
+        return output.text_embeds
+    if hasattr(output, "image_embeds") and output.image_embeds is not None:
+        return output.image_embeds
+    return output[0]
 
 
 class BM25Retriever:
@@ -79,14 +91,14 @@ class SigLIPVisualRetriever:
             truncation=True,
             return_tensors="pt",
         ).to(self.device)
-        q_feat = self.model.get_text_features(**text_inputs)
+        q_feat = _extract_embed_tensor(self.model.get_text_features(**text_inputs))
         q_feat = F.normalize(q_feat, p=2, dim=-1)
 
         all_scores: List[np.ndarray] = []
         for start in range(0, len(candidate_images), batch_size):
             batch_imgs = candidate_images[start : start + batch_size]
             img_inputs = self.processor(images=batch_imgs, return_tensors="pt").to(self.device)
-            img_feats = self.model.get_image_features(**img_inputs)
+            img_feats = _extract_embed_tensor(self.model.get_image_features(**img_inputs))
             img_feats = F.normalize(img_feats, p=2, dim=-1)
             sims = torch.matmul(img_feats, q_feat.T).squeeze(-1).cpu().numpy()
             all_scores.append(np.atleast_1d(sims))
