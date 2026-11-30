@@ -16,7 +16,7 @@ class RawPDFRegion:
     bbox: List[float]  # Normalized [0, 1000]: [x1, y1, x2, y2]
     category: str
     raw_text: str
-    page_image: Optional[Image.Image] = None
+    pdf_path: str
 
 
 _PDF_REGION_CACHE: Dict[str, List[RawPDFRegion]] = {}
@@ -42,7 +42,7 @@ def fetch_arxiv_pdf(doc_name: str, cache_dir: str = "data/pdfs") -> Optional[Pat
                 tmp_path = pdf_path.with_suffix(".tmp")
                 tmp_path.write_bytes(resp.content)
                 tmp_path.replace(pdf_path)
-                time.sleep(0.3)  # Polite rate limit for arXiv
+                time.sleep(0.25)
                 return pdf_path
         except Exception:
             pass
@@ -93,27 +93,25 @@ def _merge_boxes(boxes: List[List[float]], iou_thresh: float = 0.25) -> List[Lis
 def extract_pdf_regions(
     pdf_path: Path,
     doc_id: str,
-    render_dpi: int = 150,
     max_pages: int = 25,
 ) -> List[RawPDFRegion]:
-    """Segments a PDF into normalized [0, 1000] text, table, and figure candidate regions."""
+    """Extracts lightweight normalized [0, 1000] layout regions without holding page images in RAM."""
     if doc_id in _PDF_REGION_CACHE:
         return _PDF_REGION_CACHE[doc_id]
 
-    doc = fitz.open(str(pdf_path))
-    regions: List[RawPDFRegion] = []
-    zoom = render_dpi / 72.0
-    mat = fitz.Matrix(zoom, zoom)
+    try:
+        doc = fitz.open(str(pdf_path))
+    except Exception:
+        return []
 
+    regions: List[RawPDFRegion] = []
+    pdf_str = str(pdf_path)
     num_pages = min(len(doc), max_pages)
+
     for p_idx in range(num_pages):
         page = doc[p_idx]
         pw, ph = float(page.rect.width), float(page.rect.height)
 
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        page_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-
-        # 1. Extract text and table blocks
         page_captions: List[tuple[List[float], str]] = []
         for b_idx, blk in enumerate(page.get_text("blocks")):
             if len(blk) < 7 or int(blk[6]) != 0:
@@ -140,11 +138,10 @@ def extract_pdf_regions(
                     bbox=nbox,
                     category=cat,
                     raw_text=txt,
-                    page_image=page_img,
+                    pdf_path=pdf_str,
                 )
             )
 
-        # 2. Extract embedded images + vector chart/diagram clusters
         raw_visual_boxes: List[List[float]] = []
         for img_info in page.get_image_info(xrefs=True):
             ib = img_info.get("bbox")
@@ -159,7 +156,6 @@ def extract_pdf_regions(
 
         visual_boxes = _merge_boxes(raw_visual_boxes, iou_thresh=0.25)
         for v_idx, vbox in enumerate(visual_boxes):
-            # Classify as table if a "Table X" caption sits immediately above/inside the visual box
             v_cat = "figure"
             v_cy = 0.5 * (vbox[1] + vbox[3])
             for cbox, ctxt in page_captions:
@@ -176,10 +172,63 @@ def extract_pdf_regions(
                     bbox=vbox,
                     category=v_cat,
                     raw_text="",
-                    page_image=page_img,
+                    pdf_path=pdf_str,
                 )
             )
 
     doc.close()
     _PDF_REGION_CACHE[doc_id] = regions
     return regions
+
+
+def render_pdf_crop(
+    pdf_path: str,
+    page_idx: int,
+    bbox: List[float],
+    padding_ratio: float = 0.08,
+    render_dpi: int = 130,
+) -> Image.Image:
+    """Renders only the clipped bounding box region directly from a cached PDF on disk."""
+    try:
+        doc = fitz.open(pdf_path)
+        if page_idx < 0 or page_idx >= len(doc):
+            doc.close()
+            return Image.new("RGB", (384, 384), color=(255, 255, 255))
+
+        page = doc[page_idx]
+        pw, ph = float(page.rect.width), float(page.rect.height)
+        x1, y1, x2, y2 = bbox
+        max_c = max(abs(x1), abs(y1), abs(x2), abs(y2))
+
+        if max_c <= 1.001:
+            rx1, ry1, rx2, ry2 = x1 * pw, y1 * ph, x2 * pw, y2 * ph
+        elif max_c <= 1000.001:
+            rx1 = (x1 / 1000.0) * pw
+            ry1 = (y1 / 1000.0) * ph
+            rx2 = (x2 / 1000.0) * pw
+            ry2 = (y2 / 1000.0) * ph
+        else:
+            rx1, ry1, rx2, ry2 = x1, y1, x2, y2
+
+        bw = max(4.0, rx2 - rx1)
+        bh = max(4.0, ry2 - ry1)
+        pad_x = bw * padding_ratio
+        pad_y = bh * padding_ratio
+
+        clip = fitz.Rect(
+            max(0.0, rx1 - pad_x),
+            max(0.0, ry1 - pad_y),
+            min(pw, rx2 + pad_x),
+            min(ph, ry2 + pad_y),
+        )
+        if clip.width < 4.0 or clip.height < 4.0:
+            doc.close()
+            return Image.new("RGB", (384, 384), color=(255, 255, 255))
+
+        zoom = render_dpi / 72.0
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        doc.close()
+        return img
+    except Exception:
+        return Image.new("RGB", (384, 384), color=(255, 255, 255))

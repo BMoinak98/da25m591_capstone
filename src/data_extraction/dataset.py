@@ -1,15 +1,14 @@
-import copy
 import io
 import json
 import os
 import random
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
-from src.data_extraction.pdf_layout import extract_pdf_regions, fetch_arxiv_pdf
+from src.data_extraction.pdf_layout import extract_pdf_regions, fetch_arxiv_pdf, render_pdf_crop
 
 
 @dataclass
@@ -23,9 +22,32 @@ class CandidateRegion:
     ocr_text: str = ""
     caption: str = ""
     norm_area: float = 0.0
-    crop_image: Optional[Image.Image] = None
+    crop_image: InitVar[Optional[Image.Image]] = None
     page_image: Optional[Image.Image] = None
+    pdf_path: Optional[str] = None
+    padding_ratio: float = 0.08
     is_relevant: int = 0
+    _crop_image: Optional[Image.Image] = field(default=None, init=False, repr=False)
+
+    def __post_init__(self, crop_image: Optional[Image.Image]) -> None:
+        self._crop_image = crop_image
+
+    @property
+    def crop_image(self) -> Optional[Image.Image]:
+        if self._crop_image is not None:
+            return self._crop_image
+        if self.pdf_path:
+            return render_pdf_crop(
+                self.pdf_path,
+                self.page_idx,
+                self.bbox,
+                padding_ratio=self.padding_ratio,
+            )
+        return None
+
+    @crop_image.setter
+    def crop_image(self, value: Optional[Image.Image]) -> None:
+        self._crop_image = value
 
 
 @dataclass
@@ -95,10 +117,6 @@ def _bbox_iou(box_a: List[float], box_b: List[float]) -> float:
 
 
 def _extract_sciegqa_gt(row: Dict[str, Any]) -> List[Tuple[int, List[float], str]]:
-    """
-    Extracts ground-truth (0-indexed page_idx, [0, 1000] rel_bbox, subimg_type) tuples
-    from Yuwh07/SciEGQA rows where evidence_page is 1-indexed.
-    """
     raw_pages = row.get("evidence_page") or []
     if not isinstance(raw_pages, (list, tuple)):
         raw_pages = [raw_pages]
@@ -141,6 +159,7 @@ def _parse_sciegqa_row(
 
     gt_items = _extract_sciegqa_gt(row)
     matched_gt = [False] * len(gt_items)
+    pdf_str = str(pdf_path)
 
     candidates: List[CandidateRegion] = []
     for reg in raw_regions:
@@ -158,16 +177,15 @@ def _parse_sciegqa_row(
                 bbox=list(reg.bbox),
                 category=reg.category,
                 raw_text=reg.raw_text,
-                page_image=reg.page_image,
+                pdf_path=pdf_str,
                 is_relevant=is_rel,
             )
         )
 
-    # During training only: if an annotated GT region was missed by PDF heuristics, include it
     if inject_unmatched_gt:
-        page_img_map = {r.page_idx: r.page_image for r in raw_regions if r.page_image is not None}
+        valid_pages = {r.page_idx for r in raw_regions}
         for g_idx, (gt_page, gt_box, gt_cat) in enumerate(gt_items):
-            if not matched_gt[g_idx] and gt_page in page_img_map:
+            if not matched_gt[g_idx] and gt_page in valid_pages:
                 candidates.append(
                     CandidateRegion(
                         candidate_id=f"{doc_id}_p{gt_page}_gt{g_idx}",
@@ -176,7 +194,7 @@ def _parse_sciegqa_row(
                         bbox=list(gt_box),
                         category=gt_cat,
                         raw_text="",
-                        page_image=page_img_map[gt_page],
+                        pdf_path=pdf_str,
                         is_relevant=1,
                     )
                 )
@@ -202,14 +220,16 @@ def load_hf_sciegqa(
     if max_samples is not None and max_samples < len(ds):
         ds = ds.select(range(max_samples))
 
+    total = len(ds)
     examples: List[QueryExample] = []
     for idx, row in enumerate(ds):
         ex = _parse_sciegqa_row(row, idx, inject_unmatched_gt=is_train)
         if ex is not None and ex.candidates:
-            # Skip training queries with zero positive candidates
             if is_train and sum(c.is_relevant for c in ex.candidates) == 0:
                 continue
             examples.append(ex)
+        if (idx + 1) % 250 == 0 or (idx + 1) == total:
+            print(f"[Dataset] Processed {idx + 1}/{total} rows ({len(examples)} valid examples)...")
     return examples
 
 
@@ -247,10 +267,6 @@ def _load_image_field(img_obj: Any, base_dir: Optional[Path] = None) -> Optional
 
 
 def load_inference_file(input_path: str) -> List[QueryExample]:
-    """
-    Loads unseen test queries from a JSON or JSONL file for Docker inference.
-    Supports both pre-segmented candidates AND raw PDF paths / doc_names.
-    """
     path = Path(input_path)
     base_dir = path.parent
 
@@ -300,7 +316,7 @@ def load_inference_file(input_path: str) -> List[QueryExample]:
                     bbox=list(r.bbox),
                     category=r.category,
                     raw_text=r.raw_text,
-                    page_image=r.page_image,
+                    pdf_path=r.pdf_path,
                 )
                 for r in raw_regs
             ]
