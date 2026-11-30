@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import os
@@ -8,14 +9,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
+from src.data_extraction.pdf_layout import extract_pdf_regions, fetch_arxiv_pdf
+
 
 @dataclass
 class CandidateRegion:
     candidate_id: str
     doc_id: str
     page_idx: int
-    bbox: List[float]  # [x1, y1, x2, y2]
-    category: str = "text"  # "text", "table", "figure", etc.
+    bbox: List[float]  # Normalized [0, 1000]: [x1, y1, x2, y2]
+    category: str = "text"
     raw_text: str = ""
     ocr_text: str = ""
     caption: str = ""
@@ -44,10 +47,6 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _normalize_boxes(raw_box: Any) -> List[List[float]]:
-    """
-    Normalizes flat [x1,y1,x2,y2], polygon [[x,y],...], JSON strings,
-    or nested lists of boxes into [[x1,y1,x2,y2], ...].
-    """
     if raw_box is None:
         return []
     if isinstance(raw_box, str):
@@ -58,7 +57,6 @@ def _normalize_boxes(raw_box: Any) -> List[List[float]]:
     if not isinstance(raw_box, (list, tuple)) or len(raw_box) == 0:
         return []
 
-    # Flat list of numbers: [x1, y1, x2, y2] or flat polygon [x1, y1, x2, y2, ...]
     if all(isinstance(v, (int, float)) for v in raw_box):
         if len(raw_box) == 4:
             return [[float(v) for v in raw_box]]
@@ -68,9 +66,7 @@ def _normalize_boxes(raw_box: Any) -> List[List[float]]:
             return [[min(xs), min(ys), max(xs), max(ys)]]
         return []
 
-    # Nested list/tuple
     if all(isinstance(el, (list, tuple)) for el in raw_box):
-        # Polygon [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
         if (
             len(raw_box) >= 3
             and all(len(el) == 2 and all(isinstance(c, (int, float)) for c in el) for el in raw_box)
@@ -78,14 +74,160 @@ def _normalize_boxes(raw_box: Any) -> List[List[float]]:
             xs = [float(pt[0]) for pt in raw_box]
             ys = [float(pt[1]) for pt in raw_box]
             return [[min(xs), min(ys), max(xs), max(ys)]]
-
-        # List of boxes [[x1, y1, x2, y2], ...]
         boxes: List[List[float]] = []
         for sub in raw_box:
             boxes.extend(_normalize_boxes(sub))
         return boxes
 
     return []
+
+
+def _bbox_iou(box_a: List[float], box_b: List[float]) -> float:
+    x1 = max(box_a[0], box_b[0])
+    y1 = max(box_a[1], box_b[1])
+    x2 = min(box_a[2], box_b[2])
+    y2 = min(box_a[3], box_b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
+    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 0 else 0.0
+
+
+def _extract_sciegqa_gt(row: Dict[str, Any]) -> List[Tuple[int, List[float], str]]:
+    """
+    Extracts ground-truth (0-indexed page_idx, [0, 1000] rel_bbox, subimg_type) tuples
+    from Yuwh07/SciEGQA rows where evidence_page is 1-indexed.
+    """
+    raw_pages = row.get("evidence_page") or []
+    if not isinstance(raw_pages, (list, tuple)):
+        raw_pages = [raw_pages]
+
+    raw_rel_boxes = _normalize_boxes(row.get("rel_bbox"))
+    raw_types = row.get("subimg_type") or []
+    if not isinstance(raw_types, (list, tuple)):
+        raw_types = [raw_types]
+
+    gt_items: List[Tuple[int, List[float], str]] = []
+    for idx, box in enumerate(raw_rel_boxes):
+        p_1idx = _safe_int(raw_pages[idx] if idx < len(raw_pages) else (raw_pages[0] if raw_pages else 1), 1)
+        p_0idx = max(0, p_1idx - 1)
+        t_raw = raw_types[idx] if idx < len(raw_types) else (raw_types[0] if raw_types else "figure")
+        if isinstance(t_raw, list):
+            t_raw = t_raw[0] if t_raw else "figure"
+        cat = "figure" if str(t_raw).lower() in ("image", "chart", "plot", "diagram") else str(t_raw).lower()
+        gt_items.append((p_0idx, box, cat))
+
+    return gt_items
+
+
+def _parse_sciegqa_row(
+    row: Dict[str, Any],
+    idx: int,
+    pdf_cache_dir: str = "data/pdfs",
+    inject_unmatched_gt: bool = False,
+) -> Optional[QueryExample]:
+    query_id = str(row.get("id") or row.get("question_id") or f"q_{idx}")
+    doc_id = str(row.get("doc_name") or row.get("doc_id") or f"doc_{idx}").strip()
+    question = str(row.get("query") or row.get("question") or "").strip()
+
+    pdf_path = fetch_arxiv_pdf(doc_id, cache_dir=pdf_cache_dir)
+    if pdf_path is None:
+        return None
+
+    raw_regions = extract_pdf_regions(pdf_path, doc_id=doc_id)
+    if not raw_regions:
+        return None
+
+    gt_items = _extract_sciegqa_gt(row)
+    matched_gt = [False] * len(gt_items)
+
+    candidates: List[CandidateRegion] = []
+    for reg in raw_regions:
+        is_rel = 0
+        for g_idx, (gt_page, gt_box, _) in enumerate(gt_items):
+            if reg.page_idx == gt_page and _bbox_iou(reg.bbox, gt_box) >= 0.40:
+                is_rel = 1
+                matched_gt[g_idx] = True
+
+        candidates.append(
+            CandidateRegion(
+                candidate_id=reg.candidate_id,
+                doc_id=doc_id,
+                page_idx=reg.page_idx,
+                bbox=list(reg.bbox),
+                category=reg.category,
+                raw_text=reg.raw_text,
+                page_image=reg.page_image,
+                is_relevant=is_rel,
+            )
+        )
+
+    # During training only: if an annotated GT region was missed by PDF heuristics, include it
+    if inject_unmatched_gt:
+        page_img_map = {r.page_idx: r.page_image for r in raw_regions if r.page_image is not None}
+        for g_idx, (gt_page, gt_box, gt_cat) in enumerate(gt_items):
+            if not matched_gt[g_idx] and gt_page in page_img_map:
+                candidates.append(
+                    CandidateRegion(
+                        candidate_id=f"{doc_id}_p{gt_page}_gt{g_idx}",
+                        doc_id=doc_id,
+                        page_idx=gt_page,
+                        bbox=list(gt_box),
+                        category=gt_cat,
+                        raw_text="",
+                        page_image=page_img_map[gt_page],
+                        is_relevant=1,
+                    )
+                )
+
+    return QueryExample(
+        query_id=query_id,
+        doc_id=doc_id,
+        question=question,
+        candidates=candidates,
+        metadata={"category": row.get("category", "")},
+    )
+
+
+def load_hf_sciegqa(
+    dataset_name: str,
+    split: str = "train",
+    max_samples: Optional[int] = None,
+    is_train: bool = False,
+) -> List[QueryExample]:
+    from datasets import load_dataset
+
+    ds = load_dataset(dataset_name, split=split)
+    if max_samples is not None and max_samples < len(ds):
+        ds = ds.select(range(max_samples))
+
+    examples: List[QueryExample] = []
+    for idx, row in enumerate(ds):
+        ex = _parse_sciegqa_row(row, idx, inject_unmatched_gt=is_train)
+        if ex is not None and ex.candidates:
+            # Skip training queries with zero positive candidates
+            if is_train and sum(c.is_relevant for c in ex.candidates) == 0:
+                continue
+            examples.append(ex)
+    return examples
+
+
+def split_by_document(
+    examples: List[QueryExample],
+    val_ratio: float = 0.1,
+    seed: int = 42,
+) -> Tuple[List[QueryExample], List[QueryExample]]:
+    doc_ids = sorted(list({ex.doc_id for ex in examples}))
+    rng = random.Random(seed)
+    rng.shuffle(doc_ids)
+
+    n_val = max(1, int(len(doc_ids) * val_ratio))
+    val_docs = set(doc_ids[:n_val])
+
+    train_ex = [ex for ex in examples if ex.doc_id not in val_docs]
+    val_ex = [ex for ex in examples if ex.doc_id in val_docs]
+    return train_ex, val_ex
 
 
 def _load_image_field(img_obj: Any, base_dir: Optional[Path] = None) -> Optional[Image.Image]:
@@ -104,224 +246,68 @@ def _load_image_field(img_obj: Any, base_dir: Optional[Path] = None) -> Optional
     return None
 
 
-def _bbox_iou(box_a: List[float], box_b: List[float]) -> float:
-    x1 = max(box_a[0], box_b[0])
-    y1 = max(box_a[1], box_b[1])
-    x2 = min(box_a[2], box_b[2])
-    y2 = min(box_a[3], box_b[3])
-    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
-    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
-    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
-    denom = area_a + area_b - inter
-    return inter / denom if denom > 0 else 0.0
-
-
-def _extract_gt_boxes(row: Dict[str, Any]) -> Tuple[List[Tuple[int, List[float]]], set]:
-    gt_boxes: List[Tuple[int, List[float]]] = []
-    gt_ids = set(
-        str(x)
-        for x in (row.get("relevant_ids") or row.get("answer_region_ids") or row.get("gt_ids") or [])
-    )
-
-    evidence_list = row.get("evidence") or row.get("evidences") or row.get("gt_regions") or []
-    if isinstance(evidence_list, str):
-        try:
-            evidence_list = json.loads(evidence_list)
-        except Exception:
-            evidence_list = []
-
-    if evidence_list:
-        for ev in evidence_list:
-            if isinstance(ev, dict):
-                raw_p = ev.get("page_idx", ev.get("page", ev.get("page_id", 0)))
-                raw_b = ev.get("bbox") or ev.get("box") or ev.get("bboxes")
-                norm_bs = _normalize_boxes(raw_b)
-                if isinstance(raw_p, (list, tuple)) and len(raw_p) == len(norm_bs):
-                    for p_item, b_item in zip(raw_p, norm_bs):
-                        gt_boxes.append((_safe_int(p_item, 0), b_item))
-                else:
-                    p_idx = _safe_int(raw_p, 0)
-                    for b_item in norm_bs:
-                        gt_boxes.append((p_idx, b_item))
-                if "candidate_id" in ev or "id" in ev:
-                    gt_ids.add(str(ev.get("candidate_id") or ev.get("id")))
-            else:
-                for b_item in _normalize_boxes(ev):
-                    gt_boxes.append((0, b_item))
-    else:
-        raw_b = row.get("bbox") or row.get("bboxes") or row.get("gt_bbox")
-        raw_p = row.get("page_idx", row.get("page", row.get("page_ids", 0)))
-        norm_bs = _normalize_boxes(raw_b)
-        if isinstance(raw_p, (list, tuple)) and len(raw_p) == len(norm_bs):
-            for p_item, b_item in zip(raw_p, norm_bs):
-                gt_boxes.append((_safe_int(p_item, 0), b_item))
-        else:
-            p_idx = _safe_int(raw_p, 0)
-            for b_item in norm_bs:
-                gt_boxes.append((p_idx, b_item))
-
-    return gt_boxes, gt_ids
-
-
-def _extract_raw_candidates(row: Dict[str, Any]) -> List[Dict[str, Any]]:
-    for key in ("candidates", "regions", "elements", "layout", "blocks", "chunks"):
-        val = row.get(key)
-        if isinstance(val, str):
-            try:
-                val = json.loads(val)
-            except Exception:
-                val = None
-        if isinstance(val, list) and len(val) > 0:
-            return val
-
-    # Fallback: parallel list columns (e.g., candidate_bboxes, candidate_texts)
-    cand_boxes = row.get("candidate_bboxes") or row.get("region_bboxes") or []
-    if isinstance(cand_boxes, list) and len(cand_boxes) > 0:
-        cand_texts = row.get("candidate_texts") or row.get("region_texts") or [""] * len(cand_boxes)
-        cand_types = row.get("candidate_types") or row.get("region_types") or ["text"] * len(cand_boxes)
-        cand_pages = row.get("candidate_pages") or row.get("region_pages") or [0] * len(cand_boxes)
-        assembled = []
-        for i, box in enumerate(cand_boxes):
-            assembled.append({
-                "bbox": box,
-                "text": cand_texts[i] if i < len(cand_texts) else "",
-                "category": cand_types[i] if i < len(cand_types) else "text",
-                "page_idx": cand_pages[i] if i < len(cand_pages) else 0,
-            })
-        return assembled
-
-    return []
-
-
-def _parse_hf_row(row: Dict[str, Any], idx: int) -> QueryExample:
-    """
-    Normalizes a row from Yuwh07/SciEGQA-Train or Yuwh07/SciEGQA-Bench into a QueryExample
-    containing the full document candidate pool C = {c_1, ..., c_n}.
-    """
-    query_id = str(row.get("id") or row.get("question_id") or f"q_{idx}")
-    doc_id = str(row.get("doc_id") or row.get("arxiv_id") or row.get("pdf_id") or f"doc_{idx}")
-    question = str(row.get("question") or row.get("query") or "").strip()
-
-    raw_pages = row.get("images") or row.get("page_images") or row.get("pages") or []
-    if not raw_pages and row.get("image") is not None:
-        raw_pages = [row["image"]]
-    page_images = [_load_image_field(p) for p in raw_pages]
-
-    gt_boxes, gt_ids = _extract_gt_boxes(row)
-    raw_candidates = _extract_raw_candidates(row)
-    candidates: List[CandidateRegion] = []
-
-    for c_idx, cand in enumerate(raw_candidates):
-        if not isinstance(cand, dict):
-            continue
-        cid = str(cand.get("candidate_id") or cand.get("id") or f"{doc_id}_c{c_idx}")
-        p_idx = _safe_int(cand.get("page_idx", cand.get("page", cand.get("page_id", 0))), 0)
-
-        norm_c = _normalize_boxes(cand.get("bbox") or cand.get("box") or cand.get("bboxes"))
-        bbox = norm_c[0] if norm_c else [0.0, 0.0, 1.0, 1.0]
-
-        category = str(cand.get("category") or cand.get("type") or cand.get("label") or "text").lower()
-        raw_text = str(cand.get("text") or cand.get("content") or "").strip()
-
-        crop_img = _load_image_field(cand.get("crop_image") or cand.get("image"))
-        page_img = page_images[p_idx] if 0 <= p_idx < len(page_images) else None
-
-        is_rel = _safe_int(cand.get("is_relevant", 0), 0)
-        if cid in gt_ids:
-            is_rel = 1
-        elif gt_boxes:
-            for gt_p, gt_b in gt_boxes:
-                if gt_p == p_idx and _bbox_iou(bbox, gt_b) >= 0.5:
-                    is_rel = 1
-                    break
-
-        candidates.append(
-            CandidateRegion(
-                candidate_id=cid,
-                doc_id=doc_id,
-                page_idx=p_idx,
-                bbox=bbox,
-                category=category,
-                raw_text=raw_text,
-                crop_image=crop_img,
-                page_image=page_img,
-                is_relevant=is_rel,
-            )
-        )
-
-    return QueryExample(
-        query_id=query_id,
-        doc_id=doc_id,
-        question=question,
-        candidates=candidates,
-        metadata={"num_pages": len(page_images)},
-    )
-
-
-def load_hf_sciegqa(
-    dataset_name: str,
-    split: str = "train",
-    max_samples: Optional[int] = None,
-) -> List[QueryExample]:
-    from datasets import load_dataset
-
-    ds = load_dataset(dataset_name, split=split)
-    if max_samples is not None and max_samples < len(ds):
-        ds = ds.select(range(max_samples))
-
-    examples: List[QueryExample] = []
-    for idx, row in enumerate(ds):
-        ex = _parse_hf_row(row, idx)
-        if ex.candidates:
-            examples.append(ex)
-    return examples
-
-
-def split_by_document(
-    examples: List[QueryExample],
-    val_ratio: float = 0.1,
-    seed: int = 42,
-) -> Tuple[List[QueryExample], List[QueryExample]]:
-    """Splits examples by document ID to prevent cross-split data leakage."""
-    doc_ids = sorted(list({ex.doc_id for ex in examples}))
-    rng = random.Random(seed)
-    rng.shuffle(doc_ids)
-
-    n_val = max(1, int(len(doc_ids) * val_ratio))
-    val_docs = set(doc_ids[:n_val])
-
-    train_ex = [ex for ex in examples if ex.doc_id not in val_docs]
-    val_ex = [ex for ex in examples if ex.doc_id in val_docs]
-    return train_ex, val_ex
-
-
 def load_inference_file(input_path: str) -> List[QueryExample]:
-    """Loads unseen test queries from a JSON or JSONL file for Docker inference."""
+    """
+    Loads unseen test queries from a JSON or JSONL file for Docker inference.
+    Supports both pre-segmented candidates AND raw PDF paths / doc_names.
+    """
     path = Path(input_path)
     base_dir = path.parent
 
     if path.suffix.lower() == ".jsonl":
-        records = []
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     else:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(path.read_text(encoding="utf-8"))
         records = data if isinstance(data, list) else data.get("data", data.get("examples", []))
 
     examples: List[QueryExample] = []
     for idx, row in enumerate(records):
-        if "page_images" in row and isinstance(row["page_images"], list):
-            row["page_images"] = [
-                str(base_dir / p) if isinstance(p, str) and not os.path.isabs(p) else p
-                for p in row["page_images"]
+        query_id = str(row.get("id") or row.get("query_id") or f"q_{idx}")
+        doc_id = str(row.get("doc_name") or row.get("doc_id") or f"doc_{idx}")
+        question = str(row.get("query") or row.get("question") or "").strip()
+
+        raw_cands = row.get("candidates") or row.get("regions") or []
+        if raw_cands:
+            raw_pages = row.get("page_images") or row.get("images") or []
+            page_imgs = [_load_image_field(p, base_dir=base_dir) for p in raw_pages]
+            candidates: List[CandidateRegion] = []
+            for c_idx, c in enumerate(raw_cands):
+                p_idx = _safe_int(c.get("page_idx", c.get("page", 0)), 0)
+                boxes = _normalize_boxes(c.get("rel_bbox") or c.get("bbox") or [0, 0, 1000, 1000])
+                candidates.append(
+                    CandidateRegion(
+                        candidate_id=str(c.get("candidate_id") or c.get("id") or f"{doc_id}_c{c_idx}"),
+                        doc_id=doc_id,
+                        page_idx=p_idx,
+                        bbox=boxes[0] if boxes else [0.0, 0.0, 1000.0, 1000.0],
+                        category=str(c.get("category") or c.get("type") or "text").lower(),
+                        raw_text=str(c.get("text") or "").strip(),
+                        crop_image=_load_image_field(c.get("crop_image") or c.get("image"), base_dir=base_dir),
+                        page_image=page_imgs[p_idx] if 0 <= p_idx < len(page_imgs) else None,
+                    )
+                )
+            examples.append(QueryExample(query_id=query_id, doc_id=doc_id, question=question, candidates=candidates))
+        elif row.get("pdf_path"):
+            pdf_p = Path(row["pdf_path"])
+            if not pdf_p.is_absolute():
+                pdf_p = base_dir / pdf_p
+            raw_regs = extract_pdf_regions(pdf_p, doc_id=doc_id)
+            cands = [
+                CandidateRegion(
+                    candidate_id=r.candidate_id,
+                    doc_id=doc_id,
+                    page_idx=r.page_idx,
+                    bbox=list(r.bbox),
+                    category=r.category,
+                    raw_text=r.raw_text,
+                    page_image=r.page_image,
+                )
+                for r in raw_regs
             ]
-        for cand in row.get("candidates", []):
-            for key in ("crop_image", "image"):
-                if key in cand and isinstance(cand[key], str) and not os.path.isabs(cand[key]):
-                    cand[key] = str(base_dir / cand[key])
-        examples.append(_parse_hf_row(row, idx))
+            examples.append(QueryExample(query_id=query_id, doc_id=doc_id, question=question, candidates=cands))
+        else:
+            ex = _parse_sciegqa_row(row, idx, inject_unmatched_gt=False)
+            if ex is not None:
+                examples.append(ex)
+
     return examples
