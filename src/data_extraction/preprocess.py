@@ -24,8 +24,12 @@ class RegionPreprocessor:
     @property
     def ocr_engine(self):
         if self._ocr_engine is None and self.use_ocr:
-            from rapidocr_onnxruntime import RapidOCR
-            self._ocr_engine = RapidOCR()
+            try:
+                from rapidocr import RapidOCR
+                self._ocr_engine = RapidOCR()
+            except ImportError:
+                from rapidocr_onnxruntime import RapidOCR
+                self._ocr_engine = RapidOCR()
         return self._ocr_engine
 
     def _to_pixel_bbox(self, bbox: List[float], width: int, height: int) -> List[int]:
@@ -85,7 +89,6 @@ class RegionPreprocessor:
             return cand.raw_text
         if not self.use_ocr:
             return ""
-        # Only run OCR on visual/table candidates lacking embedded PDF text
         if not any(k in cand.category for k in ("figure", "table", "chart", "plot", "diagram", "image")):
             return ""
 
@@ -100,11 +103,14 @@ class RegionPreprocessor:
             self._ocr_cache[cache_key] = ""
             return ""
 
-        result, _ = self.ocr_engine(np.array(crop_img))
-        extracted = (
-            " ".join(str(line[1]).strip() for line in result if len(line) >= 2)
-            if result else ""
-        )
+        out = self.ocr_engine(np.array(crop_img))
+        if hasattr(out, "txts"):
+            extracted = " ".join(str(t).strip() for t in (out.txts or []) if str(t).strip())
+        elif isinstance(out, tuple) and len(out) >= 1 and out[0]:
+            extracted = " ".join(str(line[1]).strip() for line in out[0] if len(line) >= 2)
+        else:
+            extracted = ""
+
         self._ocr_cache[cache_key] = extracted
         return extracted
 
