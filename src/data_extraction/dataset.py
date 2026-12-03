@@ -2,7 +2,7 @@ import io
 import json
 import os
 import random
-from dataclasses import InitVar, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,15 +22,11 @@ class CandidateRegion:
     ocr_text: str = ""
     caption: str = ""
     norm_area: float = 0.0
-    crop_image: InitVar[Optional[Image.Image]] = None
     page_image: Optional[Image.Image] = None
     pdf_path: Optional[str] = None
     padding_ratio: float = 0.08
     is_relevant: int = 0
-    _crop_image: Optional[Image.Image] = field(default=None, init=False, repr=False)
-
-    def __post_init__(self, crop_image: Optional[Image.Image]) -> None:
-        self._crop_image = crop_image
+    _crop_image: Optional[Image.Image] = field(default=None, repr=False)
 
     @property
     def crop_image(self) -> Optional[Image.Image]:
@@ -298,8 +294,8 @@ def load_inference_file(input_path: str) -> List[QueryExample]:
                         bbox=boxes[0] if boxes else [0.0, 0.0, 1000.0, 1000.0],
                         category=str(c.get("category") or c.get("type") or "text").lower(),
                         raw_text=str(c.get("text") or "").strip(),
-                        crop_image=_load_image_field(c.get("crop_image") or c.get("image"), base_dir=base_dir),
                         page_image=page_imgs[p_idx] if 0 <= p_idx < len(page_imgs) else None,
+                        _crop_image=_load_image_field(c.get("crop_image") or c.get("image"), base_dir=base_dir),
                     )
                 )
             examples.append(QueryExample(query_id=query_id, doc_id=doc_id, question=question, candidates=candidates))
