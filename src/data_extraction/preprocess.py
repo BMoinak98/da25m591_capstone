@@ -20,6 +20,7 @@ class RegionPreprocessor:
         self.use_ocr = use_ocr
         self._ocr_engine = None
         self._ocr_cache: Dict[str, str] = {}
+        self._prepared_count = 0
 
     @property
     def ocr_engine(self):
@@ -98,12 +99,25 @@ class RegionPreprocessor:
         if cache_key in self._ocr_cache:
             return self._ocr_cache[cache_key]
 
-        crop_img = self.crop_region(cand)
-        if crop_img.width < 12 or crop_img.height < 12:
+        engine = self.ocr_engine
+        if engine is None:
             self._ocr_cache[cache_key] = ""
             return ""
 
-        out = self.ocr_engine(np.array(crop_img))
+        crop_img = self.crop_region(cand)
+        if crop_img.width < 48 or crop_img.height < 48:
+            self._ocr_cache[cache_key] = ""
+            return ""
+
+        max_side = max(crop_img.width, crop_img.height)
+        if max_side > 512:
+            scale = 512.0 / max_side
+            crop_img = crop_img.resize(
+                (max(32, int(crop_img.width * scale)), max(32, int(crop_img.height * scale))),
+                Image.Resampling.BILINEAR,
+            )
+
+        out = engine(np.array(crop_img))
         if hasattr(out, "txts"):
             extracted = " ".join(str(t).strip() for t in (out.txts or []) if str(t).strip())
         elif isinstance(out, tuple) and len(out) >= 1 and out[0]:
@@ -161,6 +175,9 @@ class RegionPreprocessor:
                 cand.norm_area = min(1.0, (bw / 1000.0) * (bh / 1000.0))
 
         self.attach_nearest_captions(example.candidates)
+        self._prepared_count += 1
+        if self._prepared_count % 250 == 0:
+            print(f"[Preprocess] Extracted OCR & captions for {self._prepared_count} examples...", flush=True)
         return example
 
     @staticmethod

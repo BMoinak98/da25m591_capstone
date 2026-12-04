@@ -1,7 +1,8 @@
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 import pymupdf as fitz
 import requests
@@ -25,6 +26,8 @@ _PDF_REGION_CACHE: Dict[str, List[RawPDFRegion]] = {}
 def fetch_arxiv_pdf(doc_name: str, cache_dir: str = "data/pdfs") -> Optional[Path]:
     """Downloads and caches an arXiv PDF by doc_name (e.g. '2303.13740')."""
     clean_id = str(doc_name).strip().replace(".pdf", "")
+    if not clean_id:
+        return None
     out_dir = Path(cache_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = out_dir / f"{clean_id}.pdf"
@@ -37,18 +40,51 @@ def fetch_arxiv_pdf(doc_name: str, cache_dir: str = "data/pdfs") -> Optional[Pat
 
     for attempt in range(3):
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(url, headers=headers, timeout=20)
             if resp.status_code == 200 and resp.content[:4] == b"%PDF":
-                tmp_path = pdf_path.with_suffix(".tmp")
+                tmp_path = pdf_path.with_suffix(f".{time.time_ns()}.tmp")
                 tmp_path.write_bytes(resp.content)
                 tmp_path.replace(pdf_path)
-                time.sleep(0.25)
                 return pdf_path
+            if resp.status_code == 404:
+                return None
         except Exception:
             pass
-        time.sleep(1.5 * (attempt + 1))
+        time.sleep(1.0 * (attempt + 1))
 
     return None
+
+
+def prefetch_arxiv_pdfs(
+    doc_names: Iterable[str],
+    cache_dir: str = "data/pdfs",
+    max_workers: int = 8,
+) -> None:
+    """Concurrently downloads uncached arXiv PDFs to local SSD with live progress."""
+    unique_ids = sorted({str(d).strip().replace(".pdf", "") for d in doc_names if str(d).strip()})
+    out_dir = Path(cache_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    missing = [
+        doc_id for doc_id in unique_ids
+        if not ((out_dir / f"{doc_id}.pdf").exists() and (out_dir / f"{doc_id}.pdf").stat().st_size > 1024)
+    ]
+    cached_count = len(unique_ids) - len(missing)
+    print(f"[PDF Fetch] {cached_count}/{len(unique_ids)} PDFs already cached; fetching {len(missing)} in parallel...", flush=True)
+
+    if not missing:
+        return
+
+    done = 0
+    ok = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(fetch_arxiv_pdf, doc_id, cache_dir): doc_id for doc_id in missing}
+        for fut in as_completed(futures):
+            done += 1
+            if fut.result() is not None:
+                ok += 1
+            if done % 100 == 0 or done == len(missing):
+                print(f"[PDF Fetch] Downloaded {done}/{len(missing)} ({ok} succeeded)...", flush=True)
 
 
 def _norm_box(x0: float, y0: float, x1: float, y1: float, pw: float, ph: float) -> List[float]:
@@ -186,7 +222,7 @@ def render_pdf_crop(
     page_idx: int,
     bbox: List[float],
     padding_ratio: float = 0.08,
-    render_dpi: int = 130,
+    render_dpi: int = 120,
 ) -> Image.Image:
     """Renders only the clipped bounding box region directly from a cached PDF on disk."""
     try:

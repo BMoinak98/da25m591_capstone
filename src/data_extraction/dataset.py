@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
 
-from src.data_extraction.pdf_layout import extract_pdf_regions, fetch_arxiv_pdf, render_pdf_crop
+from src.data_extraction.pdf_layout import extract_pdf_regions, fetch_arxiv_pdf, render_pdf_crop, prefetch_arxiv_pdfs
 
 
 @dataclass
@@ -216,6 +216,9 @@ def load_hf_sciegqa(
     if max_samples is not None and max_samples < len(ds):
         ds = ds.select(range(max_samples))
 
+    doc_names = [row.get("doc_name") or row.get("doc_id") or "" for row in ds]
+    prefetch_arxiv_pdfs(doc_names, cache_dir="data/pdfs", max_workers=8)
+
     total = len(ds)
     examples: List[QueryExample] = []
     for idx, row in enumerate(ds):
@@ -225,9 +228,8 @@ def load_hf_sciegqa(
                 continue
             examples.append(ex)
         if (idx + 1) % 250 == 0 or (idx + 1) == total:
-            print(f"[Dataset] Processed {idx + 1}/{total} rows ({len(examples)} valid examples)...")
+            print(f"[Dataset] Parsed {idx + 1}/{total} rows ({len(examples)} valid examples)...", flush=True)
     return examples
-
 
 def split_by_document(
     examples: List[QueryExample],
