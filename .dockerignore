@@ -11,3 +11,4 @@ outputs/
 src/training/
 src/evaluation/
 requirements-train.txt
+.env
