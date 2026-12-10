@@ -65,6 +65,15 @@ DOCKER_BUILDKIT=1 docker build \
   -t da25m591-sciegqa:latest .
 ```
 
+## Quick Start with Pre-Built Docker Image
+
+A pre-built container image (including all dependencies and fine-tuned checkpoints) is published on GitHub Container Registry.
+
+### 1. Pull the Image
+```bash
+docker pull ghcr.io/bmoinak98/da25m591-sciegqa:latest
+```
+
 ### 2. Run Interactive Web UI & HTTP API
 
 Both `predict.py` and `ui.py` live inside the same image. To launch the interactive Web UI container (`sciegqa-ui`), override the default entrypoint and map port `7860`:
